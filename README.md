@@ -1,5 +1,7 @@
 # Windows File Detector
 
+[![Patreon](https://c5.patreon.com/external/logo/become_a_patron_button.png)](https://www.patreon.com/cw/shibisty)
+
 A PySide6 desktop tool that watches a folder tree on Windows and shows, in
 real time, which files are being **created / modified / deleted / renamed**
 (via [watchdog](https://pypi.org/project/watchdog/)), and — when possible —
@@ -166,4 +168,8 @@ To find the right values:
   miss files that are opened, read/written, and closed faster than that.
 - `MAX_ROWS` caps the table at 2000 rows; older rows are dropped from the
   top as new ones arrive.
+
+[![Patreon](https://c5.patreon.com/external/logo/become_a_patron_button.png)](https://www.patreon.com/cw/shibisty)
+
+If this project helps you, consider supporting its development on Patreon ❤️
   
