@@ -3,171 +3,189 @@
 [![Patreon](https://c5.patreon.com/external/logo/become_a_patron_button.png)](https://www.patreon.com/cw/shibisty)
 
 A PySide6 desktop tool that watches a folder tree on Windows and shows, in
-real time, which files are being **created / modified / deleted / renamed**
-(via [watchdog](https://pypi.org/project/watchdog/)), and — when possible —
-which files are currently being **read / written** at the OS level (via
-[ETW](https://learn.microsoft.com/en-us/windows/win32/etw/event-tracing-portal),
-Event Tracing for Windows), together with the process name, PID, and file
-size.
+real time:
 
-This is meant as a debugging/reverse-engineering aid, e.g. for figuring out
-which files a game, installer, or other third-party program actually
-touches while it runs.
+- which files are being **read and written**, by **which process**, and how
+  much (via [ETW](https://learn.microsoft.com/en-us/windows/win32/etw/event-tracing-portal),
+  Event Tracing for Windows);
+- which files a process **opens** or already holds open;
+- which files are **created / modified / deleted / renamed** (via
+  [watchdog](https://pypi.org/project/watchdog/)), with the responsible
+  process filled in from what ETW saw.
+
+It is meant as a debugging and reverse-engineering aid: finding out which
+files a game, installer or other third-party program actually touches while
+it runs. No kernel driver is involved.
 
 ## Requirements
 
-- Windows (the app refuses to start on any other OS)
-- Python 3.9+
+- Windows 10 or 11 (the app refuses to start on any other OS)
+- Python 3.10+
 - `PySide6`, `watchdog`, `psutil`
-- Optional: [`pyetwkit`](https://pypi.org/project/pyetwkit/) for READ/WRITE
-  detection via ETW. Without it, the app still works, just without
-  ETW-based READ/WRITE events (see [Detection layers](#detection-layers)
-  below for the fallback).
-- **Administrator rights** are required for the ETW session to start. If
-  the app isn't running elevated, ETW READ/WRITE tracking is silently
-  unavailable — the ETW status line in the UI will tell you why.
+- [`pyetwkit`](https://pypi.org/project/pyetwkit/) **3.1.0 or newer** for
+  READ / WRITE. Older versions decode only a fixed handful of event fields,
+  which is enough for OPEN but not for READ / WRITE; the status line says so
+  when that is the case.
+- **Administrator rights**, required by ETW.
 
 ```bash
-pip install PySide6 watchdog psutil pyetwkit
+pip install -U PySide6 watchdog psutil pyetwkit
 ```
 
-Run as administrator (right-click → "Run as administrator", or launch from
-an elevated terminal):
+Run it elevated (right-click → "Run as administrator", or from an elevated
+terminal):
 
 ```bash
 python file_detector.py
 ```
 
+Without `pyetwkit` or without administrator rights the app still runs, in a
+reduced mode: file changes from the watcher, plus OPEN rows from a slow
+periodic scan of open handles. The **ETW:** line under the folder path always
+says which mode is active and why.
+
 ## What you see
 
-| Column    | Meaning                                                              |
-|-----------|-----------------------------------------------------------------------|
-| Time      | Local time the event was captured                                    |
-| Operation | `READ`, `WRITE`, `MODIFY`, `CREATE`, `DELETE`, `RENAME`, or `DEBUG`   |
-| File      | Full path of the affected file                                       |
-| Process   | Name of the process responsible, if known (`Watchdog` if unknown)    |
-| PID       | Process ID, if known                                                 |
-| Size      | File size in bytes, if known                                         |
+| Column    | Meaning                                                                    |
+|-----------|----------------------------------------------------------------------------|
+| Time      | Local time of the event                                                    |
+| Operation | see below                                                                  |
+| File      | Full path of the file                                                      |
+| Process   | Process responsible; `?` if it could not be determined                     |
+| PID       | Its process id                                                             |
+| Size      | Size of the file in bytes at that moment                                   |
+| Ops       | READ / WRITE / OPEN: number of calls summed up in the row                  |
+| Bytes     | READ / WRITE: number of bytes requested by those calls                     |
 
-Colors in the table match the checkboxes (READ = cyan, WRITE = orange-red,
-MODIFY = magenta, CREATE = green, DELETE = red, RENAME = yellow, DEBUG =
-grey).
+| Operation                              | Source        | Meaning                                                    |
+|----------------------------------------|---------------|------------------------------------------------------------|
+| `READ`, `WRITE`                        | ETW           | The process really read / wrote the file                   |
+| `OPEN` with a number in Ops            | ETW           | The process opened the file that many times                |
+| `OPEN` with Ops empty                  | handle scan   | The process holds the file open (found by scanning)        |
+| `CREATE`, `MODIFY`, `DELETE`, `RENAME` | watcher       | The file changed on disk                                   |
+| `DEBUG`                                | ETW worker    | Diagnostics, shown while "ETW debug" is ticked             |
 
-## Detection layers
+A file can be read thousands of times per second, so READ / WRITE / OPEN are
+not shown call by call: there is **one row per process and file per second**,
+with the number of calls in Ops and the bytes in Bytes. A file that is being
+read "right now" is one that keeps producing a new READ row every second.
 
-Getting reliable READ/WRITE/PID attribution on Windows without kernel
-drivers is genuinely hard, so this tool combines three independent
-mechanisms, each running in its own OS process so that a failure or a
-slow/blocked call in one of them can never freeze the GUI:
+## How it works
 
-1. **Watchdog (filesystem watcher)** — reports `CREATE` / `MODIFY` /
-   `DELETE` / `RENAME` reliably and with low overhead, but the OS-level
-   filesystem watch API it's built on doesn't expose *which process*
-   caused the change, so on its own it can only report `Process: Watchdog`
-   with no PID.
+Three sources run side by side, each in its own OS process so that a slow or
+stuck call in one of them cannot freeze the window.
 
-2. **ETW (Event Tracing for Windows)** — the only layer that can report
-   true `READ`/`WRITE` operations together with the PID that performed
-   them, in real time, no matter how briefly the file was open. Requires
-   admin rights and the `pyetwkit` package. Runs as a **separate process**
-   (`etw_worker`) so that if the kernel session or `pyetwkit` misbehaves,
-   only that process is affected.
+### 1. ETW: who reads, writes and opens
 
-   The mapping from raw ETW `event_id`/`opcode` values to READ/WRITE isn't
-   documented consistently across `pyetwkit` builds — see
-   [Tuning ETW event IDs](#tuning-etw-event-ids-etw-debug) below for how to
-   calibrate it for your installation.
+The worker listens to the `Microsoft-Windows-Kernel-File` provider in an
+ordinary real-time ETW session. A Read or Write event does not contain a file
+name. It carries `FileObject` (one particular open handle) and `FileKey` (the
+file itself); the name comes in the Create event that opened the handle. The
+worker therefore remembers `FileObject → path` for every open inside the
+monitored folder and resolves each read and write through that table. The
+process comes from the event header (or from the thread that issued the I/O,
+when the two differ).
 
-3. **Open-file handle scanner** (`open_file_scan_worker`) — a fallback/
-   supplement that polls `psutil.Process.open_files()` for every running
-   process once a second, and:
-   - fills in PID/process name/size for `Watchdog` events, by checking
-     whether the file was held open by some process at the time;
-   - emits a synthetic `READ` event the moment a file under the monitored
-     folder newly appears in some process's open-handle list.
+`pyetwkit`'s own `KernelSession` is not used: in every release checked
+(1.0.0 – 3.2.0) it enables process events only, whatever flags are set, and
+never delivers a file event.
 
-   This is a *polling* heuristic based on "the handle is currently open",
-   not a true operation trace — a file opened, read, and closed inside one
-   polling interval (1 second) will be missed entirely. It also runs as
-   its own **separate process**, not a thread: `psutil.Process
-   .open_files()` on Windows calls the undocumented `NtQueryObject` API
-   per handle, and this is a
-   [known issue in psutil](https://github.com/giampaolo/psutil/issues/597)
-   — certain handles (e.g. named pipes with pending I/O) can make that
-   call block forever without releasing the GIL. Running it in-process as
-   a thread would freeze the whole GUI when that happens; running it as a
-   separate process means only that process gets stuck, and it's simply
-   killed and the scan restarted the next time monitoring starts.
+**Files that were already open when you pressed Start.** Their Create event
+happened earlier, so their handles are unknown. The handle scan (below) lists
+them, the worker reads one byte of each through a handle of its own, and that
+read ties the file's `FileKey` to its path; from then on activity on the
+older handles is named as well. This needs the file to be readable by a
+second process. A file the other program opened exclusively stays unnamed
+until that program reopens it.
 
-Results from all three layers are funneled into one in-process
-`queue.Queue`, batched, and flushed into the table on a 1-second timer.
+### 2. Handle scan: what was open before Start
 
-## Tuning ETW event IDs (ETW debug)
+`psutil` lists the open files of every process. Its first pass finds the
+files that are already open (shown as OPEN rows with Ops empty) and passes
+them to the ETW worker. After that it goes idle if ETW is delivering, because
+ETW reports every later open as it happens. If ETW is not available it keeps
+scanning and is the only source of OPEN rows.
 
-If the **ETW: ...** status line shows `active`, ETW is genuinely running,
-but you might still see no `READ`/`WRITE` rows from it if the numeric
-`event_id`/`opcode` values used to detect Read/Write in `detect_operation()`
-don't match your `pyetwkit` build.
+It runs as a separate process on purpose. Some handles never answer a name
+query (a pipe blocked in a synchronous read, a file on an unreachable share).
+`psutil` queries them on a helper thread with a timeout, but in `psutil`
+releases before 8.0 a timed-out query could deadlock the calling process
+([psutil #1967](https://github.com/giampaolo/psutil/issues/1967)), which
+inside the GUI process means a frozen window. A scan is also slow in those
+releases, around 0.2 s per process, so a full pass can take tens of seconds;
+processes started from the monitored folder are scanned first.
 
-To find the right values:
+### 3. Watcher: what changed on disk
 
-1. Enable the **ETW debug** checkbox (on by default).
-2. Start monitoring and read/write a file inside the monitored folder.
-3. Grey `DEBUG` rows will appear in the table (one per distinct
-   `event_id` seen, so this won't flood the table), showing something
-   like:
+`watchdog` reports CREATE / MODIFY / DELETE / RENAME. These notifications do
+not say who made the change, so each such row waits up to 2.5 seconds for
+ETW's account of the same file and then takes its process from it: first
+choice is the process that wrote, created, truncated, deleted or renamed the
+file; otherwise the one that last opened it. If nothing turns up, the Process
+column shows `?`.
 
-   ```
-   [path=yes] id=67 opcode=None top=[...] props=[FileName=..., IoSize=..., ...]
-   ```
+## The ETW status line
 
-   The `[path=yes/NO]` prefix tells you whether that event carried a
-   textual file path in its properties at all. Some raw ETW File I/O
-   events reference the file only via a `FileObject`/`FileKey` pointer
-   (resolved separately, once, when the file is opened) rather than a
-   path string — if you consistently see `[path=NO]` on events that look
-   like read/write activity, that's the reason no path-based event ever
-   reaches the table for them.
+| It says                                              | Meaning                                                                 |
+|------------------------------------------------------|-------------------------------------------------------------------------|
+| `active (pyetwkit X) - N file events - in this folder: …` | Working. The counters show how much was seen in total and in the folder |
+| `pyetwkit X cannot decode read/write events …`       | `pyetwkit` is older than 3.1.0: `pip install -U pyetwkit`                |
+| `session is running, but no file events have arrived` | The session started but the provider is silent; tick "ETW debug" and check the grey rows |
+| `not running as administrator …`                     | Restart the app elevated                                                 |
+| `pyetwkit is not installed …`                        | `pip install pyetwkit`                                                   |
+| `cannot map this folder to a kernel device path …`   | Network and virtual drives are not supported for READ / WRITE            |
+| `… events lost (system too busy)`                    | Events arrived faster than they could be processed; counts are a lower bound |
 
-4. Once you've identified the correct IDs, edit `READ_EVENT_IDS` /
-   `WRITE_EVENT_IDS` near the top of `etw_worker()` in `file_detector.py`.
-5. Turn the **ETW debug** checkbox back off once you're done — it can be
-   toggled live, without restarting monitoring.
+With **ETW debug** ticked the table also gets a few grey rows: how the kernel
+names the monitored folder, and one raw sample of each kind of event received.
+They are the first thing to look at if READ / WRITE rows do not appear.
 
-## UI features
+## UI
 
-- **Start / Stop** — begin/end monitoring of the selected folder.
-- **Clear** — empties the table and all in-flight queues. Note: while
-  monitoring is active and files are changing quickly (e.g. a test
-  program writing continuously), new rows can reappear almost
-  immediately after Clear — that's expected, not a bug; Clear doesn't
-  pause monitoring.
-- **Copy** / `Ctrl+C` — copies the selected row(s) to the clipboard as
-  tab-separated text (with header). Select multiple rows with
-  click+drag, `Ctrl+click`, or `Shift+click`.
-- **Export CSV** — exports the selected rows, or all currently visible
-  (i.e. not search-filtered) rows if nothing is selected, to a `.csv`
-  file.
-- **READ / WRITE / MODIFY checkboxes** — filter which operation types are
-  shown. `DEBUG` rows always show regardless of these checkboxes.
-- **ETW debug checkbox** — see [Tuning ETW event IDs](#tuning-etw-event-ids-etw-debug).
-- **Search** — filters the table by any field, live, and continues to
-  apply to newly arriving rows (not just the ones present when you
-  started typing).
-- **Browse...** — pick a folder. If no folder was previously saved for
-  this user, defaults to the user's home directory.
+- **Start / Stop** — begin / end monitoring of the selected folder.
+- **Clear** — empties the table and the pending queues. Monitoring continues,
+  so new rows can appear straight away.
+- **Copy** / `Ctrl+C` — copies the selected rows as tab-separated text with a
+  header. Select several rows with drag, `Ctrl+click` or `Shift+click`.
+- **Export CSV** — exports the selected rows, or all rows that pass the
+  search filter if nothing is selected.
+- **READ / WRITE / OPEN / MODIFY** — which operations are recorded. MODIFY
+  covers all four watcher operations. Unticked operations are not added to
+  the table at all.
+- **Search** — filters by any column, live, including rows that arrive later.
+- **Browse…** — pick the folder. With no previous folder saved it starts in
+  your home directory.
 
-## Known limitations
+## Limitations
 
-- Windows only.
-- ETW READ/WRITE tracking requires administrator privileges and a working
-  `pyetwkit` installation; without either, you still get `CREATE` /
-  `MODIFY` / `DELETE` / `RENAME` from Watchdog, plus best-effort `READ` /
-  PID attribution from the open-file scanner.
-- The open-file scanner is polling-based (1-second interval) and will
-  miss files that are opened, read/written, and closed faster than that.
-- `MAX_ROWS` caps the table at 2000 rows; older rows are dropped from the
-  top as new ones arrive.
+- **Start the detector before the program you want to watch** when you can.
+  Everything opened after Start is named exactly; files opened earlier depend
+  on the recovery described above.
+- **Memory-mapped files.** A program that maps a file and reads it through
+  memory issues no read calls. It shows up only when Windows has to load
+  pages from disk, not on every access.
+- **Delay.** ETW hands events over in batches, so READ / WRITE / OPEN rows
+  appear one to two seconds after the fact (the Time column shows when it
+  really happened).
+- **The System process.** Cache flushes and read-ahead that Windows performs
+  on a program's behalf are hidden, since the program's own read or write is
+  already listed. Other activity of System (PID 4) is shown.
+- **Very short-lived processes.** A process that exits within about a second
+  of touching a file may be listed as `PID 1234` without a name.
+- **Failed opens and folders** are not listed.
+- **Network drives, and folders that are mount points of another volume,**
+  are not supported by the ETW part; the watcher still works there.
+- **History before Start does not exist.** Windows keeps no record of who
+  read a file in the past. (The only built-in way to get one is to enable
+  file-system auditing on the folder in advance; the Security log then
+  records event 4663 for each access.)
+- **Table size.** The table keeps the newest 2000 rows (`MAX_ROWS`).
+- If the app is killed rather than closed, its ETW session
+  (`FileDetector-KernelFile`) may stay behind. The next Start removes it;
+  so does `logman stop FileDetector-KernelFile -ets`.
+- [Process Monitor](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon)
+  remains the reference tool for this job (it uses a kernel driver). If the
+  two ever disagree about who read a file, trust Process Monitor.
 
 [![Patreon](https://c5.patreon.com/external/logo/become_a_patron_button.png)](https://www.patreon.com/cw/shibisty)
 
