@@ -2,6 +2,8 @@
 
 [![Patreon](https://c5.patreon.com/external/logo/become_a_patron_button.png)](https://www.patreon.com/cw/shibisty)
 
+![Screenshot](_example/Screenshot_1.png)
+
 A PySide6 desktop tool that watches a folder tree on Windows and shows, in
 real time:
 
